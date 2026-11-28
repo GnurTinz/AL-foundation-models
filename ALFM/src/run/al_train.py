@@ -70,11 +70,16 @@ def al_train(vector_file: str, log_dir: str, cfg: DictConfig) -> None:
 
     # create the active learning query strategy
     query_strategy = QueryType[cfg.query_strategy.name]
+    # drop_alfa locates its cached internal-dropout embeddings next to vector_file
+    extra_params = (
+        {"vector_file": vector_file} if query_strategy is QueryType.drop_alfa else {}
+    )
     query_sampler = query_strategy.value(
         features=train_x,
         labels=train_y,
         init_sampler=init_sampler,
         **cfg.query_strategy.params,
+        **extra_params,
     )
     # meta_data = query_sampler.meta_dict()
 
@@ -101,3 +106,6 @@ def al_train(vector_file: str, log_dir: str, cfg: DictConfig) -> None:
         indices = query_sampler.query(budget)
         # indices, meta_data = query_sampler.query(budget)
         labeled_pool |= indices  # update labeled pool
+
+        if query_strategy is QueryType.drop_alfa:  # per-round query diagnostics
+            exp_logger.log_query_diagnostics(query_sampler.meta_data)

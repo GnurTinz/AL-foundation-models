@@ -1,0 +1,15 @@
+# @package _global_
+# drop_alfa: ALFA-Mix interpolation towards m internal-encoder dropout embeddings.
+# Requires the dropout cache produced by feature_extraction.py with
+#   dropout_features.enable=true dropout_features.drop_alfa_m=<m> dropout_features.encoder_drop_rate=<rho>
+defaults:
+  - override /init_strategy: random_init  # random initial pool at t = 0
+
+query_strategy:
+  name: drop_alfa
+  params:
+    drop_alfa_m: 5           # m: number of internal-encoder dropout branches
+    encoder_drop_rate: 0.2   # rho: encoder dropout rate (selects the matching cache)
+    alpha_eps: null          # epsilon; null -> alfamix default 0.2 / sqrt(D)
+    batch_size: 4096         # unlabeled samples per vectorized GPU chunk
+

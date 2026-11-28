@@ -9,6 +9,18 @@ defaults:
 split: "both"  # "train" | "test" | "both"
 
 
+# drop_alfa Stage 0: internal-encoder dropout embeddings (train/pool split only).
+# Main embeddings are always extracted (or reused) first with dropout disabled.
+dropout_features:
+  enable: false           # set true to also cache the (N, m, D) dropout embeddings
+  drop_alfa_m: 5          # m: number of stochastic forward passes per image
+  encoder_drop_rate: 0.2  # rho: dropout prob. inside the encoder's transformer blocks
+  mode: auto              # auto | native (internal nn.Dropout) | hook (forward hooks)
+  dtype: float16          # storage dtype of the memory-mapped .npy cache
+  overwrite: false        # re-extract even if a matching complete cache exists
+  seed: 0                 # seed for the dropout masks
+
+
 dataloader:
   batch_size: 64
   num_workers: 16

@@ -19,6 +19,11 @@ from ALFM.src.datasets.factory import create_dataset
 from ALFM.src.datasets.registry import DatasetType
 from ALFM.src.models.backbone_wrapper import BackboneWrapper
 from ALFM.src.models.factory import create_model
+from ALFM.src.models.internal_dropout import DropoutBackboneWrapper
+from ALFM.src.models.internal_dropout import MemmapPredictionWriter
+from ALFM.src.models.internal_dropout import dropout_cache_complete
+from ALFM.src.models.internal_dropout import dropout_cache_paths
+from ALFM.src.models.internal_dropout import write_dropout_metadata
 from ALFM.src.models.registry import ModelType
 from ALFM.src.run.utils import SharedMemoryWriter
 
@@ -120,5 +125,95 @@ def extract_features(
         features, labels = shm_writer.get_predictions()
         save_vectors(features, labels, vector_file, split)
         shm_writer.close()
+
+    trainer.strategy.barrier()
+
+
+def extract_dropout_features(
+    dataset_cfg: DictConfig,
+    model_cfg: DictConfig,
+    dropout_cfg: DictConfig,
+    dataset_dir: str,
+    model_dir: str,
+    feature_dir: str,
+    dataloader: Callable[..., DataLoader[Any]],
+    trainer_cfg: DictConfig,
+) -> None:
+    """Extract ``m`` internal-encoder dropout embeddings per pool image (drop_alfa).
+
+    The frozen backbone is run ``m`` times per image with dropout (rate ``rho``)
+    applied *inside* its transformer blocks; every weight stays frozen and every
+    normalization layer stays in eval mode. Embeddings have the same dimensionality
+    as the main features and are cached as a memory-mapped ``(N, m, D)`` ``.npy``
+    file (``float16`` by default) plus a ``.json`` metadata file, next to the main
+    ``{model}.hdf`` features. Only the training split (the AL pool) is extracted.
+
+    Args:
+        dataset_cfg (DictConfig): Config representing the dataset to use.
+        model_cfg (DictConfig): Config representing the pretrained model to use.
+        dropout_cfg (DictConfig): ``dropout_features`` config (m, rho, mode, ...).
+        dataset_dir (str): Path to the directory containing the dataset.
+        model_dir (str): Path to the directory containing the model cache.
+        feature_dir (str): Path to the directory where extracted features are saved.
+        dataloader (Callable[..., DataLoader[Any]]): Callable to create a DataLoader.
+        trainer_cfg (DictConfig): PyTorch Lightning Trainer config.
+    """
+    dataset_type = DatasetType[dataset_cfg.name]
+    model_type = ModelType[model_cfg.name]
+
+    m = int(dropout_cfg.drop_alfa_m)
+    rho = float(dropout_cfg.encoder_drop_rate)
+    dtype = str(dropout_cfg.dtype)
+
+    dst_dir = os.path.join(feature_dir, f"{dataset_type.name}")
+    vector_file = os.path.join(dst_dir, f"{model_type.name}.hdf")
+    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, "train")
+    os.makedirs(dst_dir, exist_ok=True)
+
+    if dropout_cache_complete(vector_file, m, rho) and not dropout_cfg.overwrite:
+        logging.warning(
+            f"Internal-dropout features (m={m}, rho={rho}) have already been computed "
+            + f"for the {dataset_type.name} dataset with the {model_type.name} model"
+        )
+        return  # skip feature extraction
+
+    pl.seed_everything(int(dropout_cfg.seed), workers=True)
+    model, transform = create_model(model_type, cache_dir=model_dir)
+    dataset = create_dataset(
+        dataset_type, root=dataset_dir, train=True, transform=transform
+    )
+
+    wrapper = DropoutBackboneWrapper(model, m, rho, str(dropout_cfg.mode), dtype)
+    partial_path = npy_path.replace(".npy", ".partial.npy")
+    writer = MemmapPredictionWriter(
+        partial_path, (len(dataset), m, model_cfg.num_features), dtype
+    )
+
+    prog_bar = pl.callbacks.RichProgressBar()
+    trainer = hydra.utils.instantiate(trainer_cfg, callbacks=[writer, prog_bar])
+    trainer.predict(wrapper, dataloader(dataset), return_predictions=False)
+    trainer.strategy.barrier()
+    writer.close()
+
+    if trainer.global_rank == 0:
+        os.replace(partial_path, npy_path)
+        write_dropout_metadata(
+            meta_path,
+            {
+                "complete": True,
+                "dataset": dataset_type.name,
+                "backbone": model_type.name,
+                "split": "train",
+                "shape": [len(dataset), m, int(model_cfg.num_features)],
+                "drop_alfa_m": m,
+                "encoder_drop_rate": rho,
+                "dtype": dtype,
+                "mode": wrapper.controller.mode,
+                "perturbed_modules": wrapper.controller.perturbed_modules,
+                "seed": int(dropout_cfg.seed),
+                "main_features": vector_file,
+            },
+        )
+        logging.info(f"Saved internal-dropout features to '{npy_path}'")
 
     trainer.strategy.barrier()

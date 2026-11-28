@@ -6,6 +6,7 @@ from ALFM.src.query_strategies.alfamix import AlfaMix
 from ALFM.src.query_strategies.badge import BADGE
 from ALFM.src.query_strategies.bald import BALD
 from ALFM.src.query_strategies.coreset import Coreset
+from ALFM.src.query_strategies.drop_alfa import DropAlfa
 from ALFM.src.query_strategies.dropout import Dropout
 from ALFM.src.query_strategies.entropy import Entropy
 from ALFM.src.query_strategies.margins import Margins
@@ -31,3 +32,4 @@ class QueryType(Enum):
     alfamix = AlfaMix
     typiclust = Typiclust
     dropout = Dropout
+    drop_alfa = DropAlfa

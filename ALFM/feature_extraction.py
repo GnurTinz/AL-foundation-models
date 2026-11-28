@@ -6,6 +6,7 @@ import hydra
 from dotenv import dotenv_values
 from omegaconf import DictConfig
 
+from ALFM.src.run.feature_extraction import extract_dropout_features
 from ALFM.src.run.feature_extraction import extract_features
 
 
@@ -78,6 +79,21 @@ def main(cfg: DictConfig) -> None:
             cfg.dataset,
             False,
             cfg.model,
+            dataset_dir,
+            model_dir,
+            feature_dir,
+            dataloader,
+            cfg.trainer,
+        )
+
+    # drop_alfa Stage 0: m internal-encoder dropout embeddings for the AL pool
+    dropout_cfg = cfg.get("dropout_features", None)
+
+    if dropout_cfg is not None and dropout_cfg.enable:
+        extract_dropout_features(
+            cfg.dataset,
+            cfg.model,
+            dropout_cfg,
             dataset_dir,
             model_dir,
             feature_dir,

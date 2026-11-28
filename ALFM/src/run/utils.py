@@ -96,6 +96,20 @@ class ExperimentLogger:
             writer.writerow(data)
             fh.flush()
 
+    def log_query_diagnostics(self, data: Dict[str, Any]) -> None:
+        """Append per-round query diagnostics to '{file_name}_query.csv'."""
+        csv_file = self.csv_dir / f"{self.file_name}_query.csv"
+        file_exists = os.path.isfile(csv_file)
+
+        with open(csv_file, mode="a", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(data.keys()))
+
+            if not file_exists:
+                writer.writeheader()
+
+            writer.writerow(data)
+            fh.flush()
+
 
 class SharedMemoryWriter(pl.callbacks.BasePredictionWriter):
     """Writes multi-GPU predictions to shared memory."""
