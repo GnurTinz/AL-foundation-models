@@ -1,0 +1,18 @@
+# @package _global_
+defaults:
+  - override /init_strategy: centroid_init
+
+query_strategy:
+  name: dropquery_csq_mean_fixed_alpha
+  method: dropquery+csq_mean_fixed_alpha
+  params:
+    mc_passes: 3
+    dropout: 0.75
+    shortlist_min_disagreement: 2
+    kmeans_n_init: 10
+    kmeans_backend: auto
+    calibration_fraction: 0.20
+    min_calibration_size: 20
+    fixed_alpha: 0.10
+    quantile_mode: empirical
+

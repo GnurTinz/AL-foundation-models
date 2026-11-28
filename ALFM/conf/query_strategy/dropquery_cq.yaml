@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - override /init_strategy: centroid_init
+
+query_strategy:
+  name: dropquery_cq
+  method: dropquery+cq
+  params:
+    mc_passes: 3
+    dropout: 0.75
+    shortlist_min_disagreement: 2
+    kmeans_n_init: 10
+    kmeans_backend: auto
+

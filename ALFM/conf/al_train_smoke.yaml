@@ -1,0 +1,25 @@
+defaults:
+  - al_train
+  - override query_strategy: dropquery_csq_mean
+  - _self_
+
+# Lightweight local smoke profile (Sec. 2.1(D))
+iterations:
+  n: 3          # 1 initial batch + 2 acquisition rounds
+  exp: false
+
+budget:
+  init: 1       # 1 * num_classes
+  step: 1       # 1 * num_classes
+
+seed: 1
+force_exp: true
+
+dataloader:
+  batch_size: 128
+  num_workers: 0
+
+trainer:
+  max_epochs: 5
+  precision: "32-true"
+
