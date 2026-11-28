@@ -65,10 +65,12 @@ class ExperimentLogger:
                 + "\nOverwriting previous experiment's results"
             )
 
-            csv_file = self.csv_dir / f"{self.file_name}.csv"
-
-            if os.path.isfile(csv_file):
-                os.remove(csv_file)  # remove previous experiment's results
+            for csv_file in (
+                self.csv_dir / f"{self.file_name}.csv",
+                self.csv_dir / f"{self.file_name}_query.csv",
+            ):
+                if os.path.isfile(csv_file):
+                    os.remove(csv_file)  # remove previous experiment's results
 
         logging.info(f"Saving parameters to '{self.file_name}.yaml'")
         OmegaConf.save(cfg, exp_file)

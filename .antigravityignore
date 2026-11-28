@@ -1,0 +1,12 @@
+data/
+datasets/
+checkpoints/
+embeddings/
+logs/
+outputs/
+wandb/
+*.pt
+*.pth
+*.npy
+*.npz
+*.pkl

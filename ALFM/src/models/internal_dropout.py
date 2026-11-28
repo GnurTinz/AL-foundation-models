@@ -372,6 +372,9 @@ class MemmapPredictionWriter(pl.callbacks.BasePredictionWriter):
     def close(self) -> None:
         if self.array is not None:
             self.array.flush()
+            mmap_obj = getattr(self.array, "_mmap", None)
+            if mmap_obj is not None:
+                mmap_obj.close()
             del self.array
             self.array = None
 
