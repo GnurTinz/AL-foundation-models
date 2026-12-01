@@ -158,6 +158,8 @@ class SharedMemoryWriter(pl.callbacks.BasePredictionWriter):
         raise an exception.
         """
         if self.local_rank == 0:
+            self.features = None  # type: ignore[assignment]
+            self.labels = None  # type: ignore[assignment]
             self.feature_shm.close()
             self.feature_shm.unlink()
             self.label_shm.close()
@@ -171,7 +173,7 @@ class SharedMemoryWriter(pl.callbacks.BasePredictionWriter):
         memory. The parent and child processes all share the same process group ID.
         This ID is used to create a common name for all the parallel processes.
         """
-        pgid = os.getpgid(0)
+        pgid = os.getpgid(0) if hasattr(os, "getpgid") else os.getpid()
         return f"feature-{pgid}", f"label-{pgid}"
 
     def _get_shm(self) -> Tuple[SharedMemory, SharedMemory]:

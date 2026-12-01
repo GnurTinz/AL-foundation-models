@@ -2,6 +2,8 @@
 
 import os
 
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import hydra
 from dotenv import dotenv_values
 from omegaconf import DictConfig
@@ -86,7 +88,7 @@ def main(cfg: DictConfig) -> None:
             cfg.trainer,
         )
 
-    # drop_alfa Stage 0: m internal-encoder dropout embeddings for the AL pool
+    # drop_mixing Stage 0: m internal-encoder dropout embeddings for the AL pool
     dropout_cfg = cfg.get("dropout_features", None)
 
     if dropout_cfg is not None and dropout_cfg.enable:

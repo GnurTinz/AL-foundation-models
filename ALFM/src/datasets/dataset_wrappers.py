@@ -1,8 +1,16 @@
 """Wrapper functions to standardize vision datasets."""
 
 
+import glob
+import io
 import os
+from typing import Any
+from typing import List
 from typing import Optional
+from typing import Tuple
+
+import numpy as np
+from PIL import Image
 
 # from bcv.datasets.biology.icpr2020_pollen import ICPR2020Pollen
 # from bcv.datasets.cell_biology.bbbc.bbbc048_cell_cycle import BBBC048CellCycleDataset
@@ -35,6 +43,87 @@ from torchvision.datasets import VisionDataset
 from ALFM.src.datasets.utils import CustomImageFolder
 
 
+class Food101ParquetDataset(Dataset[Any]):
+    """Read HuggingFace Parquet shards of Food-101 without loading all images into RAM.
+
+    Supports ``train-*.parquet`` (train split) and ``validation-*.parquet`` /
+    ``test-*.parquet`` (test split) under ``<root>/food-101/``. Uses lazy per-worker
+    row-group caching so sequential DataLoader iteration is fast and pickle-safe on
+    Windows (spawn multiprocessing).
+    """
+
+    def __init__(
+        self,
+        parquet_files: List[str],
+        transform: Optional[transforms.Compose] = None,
+    ) -> None:
+        import pyarrow.parquet as pq
+
+        self.parquet_files = sorted(parquet_files)
+        self.transform = transform
+
+        self._rg_map: List[Tuple[int, int]] = []
+        self._rg_ends: List[int] = []
+        total = 0
+
+        for f_idx, path in enumerate(self.parquet_files):
+            meta = pq.ParquetFile(path).metadata
+            for rg_idx in range(meta.num_row_groups):
+                total += meta.row_group(rg_idx).num_rows
+                self._rg_map.append((f_idx, rg_idx))
+                self._rg_ends.append(total)
+
+        self._rg_ends_arr = np.asarray(self._rg_ends, dtype=np.int64)
+        self._total = total
+
+        # Lazily populated per worker process (not pickled across DataLoader workers)
+        self._cached_key: Optional[Tuple[int, int]] = None
+        self._cached_images: Any = None
+        self._cached_labels: Any = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_cached_key"] = None
+        state["_cached_images"] = None
+        state["_cached_labels"] = None
+        return state
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __getitem__(self, index: int) -> Tuple[Any, int]:
+        if index < 0:
+            index += self._total
+        if index < 0 or index >= self._total:
+            raise IndexError(index)
+
+        pos = int(np.searchsorted(self._rg_ends_arr, index, side="right"))
+        start = 0 if pos == 0 else int(self._rg_ends_arr[pos - 1])
+        local_idx = index - start
+        key = self._rg_map[pos]
+
+        if self._cached_key != key:
+            import pyarrow.parquet as pq
+
+            f_idx, rg_idx = key
+            table = pq.ParquetFile(self.parquet_files[f_idx]).read_row_group(
+                rg_idx, columns=["image", "label"]
+            )
+            self._cached_images = table["image"]
+            self._cached_labels = table["label"]
+            self._cached_key = key
+
+        img_entry = self._cached_images[local_idx].as_py()
+        raw_bytes = img_entry["bytes"] if isinstance(img_entry, dict) else img_entry
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        label = int(self._cached_labels[local_idx].as_py())
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        return img, label
+
+
 class Food101Wrapper:
     @staticmethod  # don't even ask
     def __call__(
@@ -42,8 +131,19 @@ class Food101Wrapper:
         train: bool,
         transform: Optional[transforms.Compose] = None,
         download: bool = False,
-    ) -> VisionDataset:
+    ) -> Any:
+        food_dir = os.path.join(root, "food-101")
         split = "train" if train else "test"
+
+        # Prefer local HuggingFace Parquet shards if present in <root>/food-101/
+        if os.path.isdir(food_dir) and not os.path.isdir(os.path.join(food_dir, "meta")):
+            patterns = ["train-*.parquet"] if train else ["validation-*.parquet", "test-*.parquet"]
+            parquet_files: List[str] = []
+            for pat in patterns:
+                parquet_files.extend(glob.glob(os.path.join(food_dir, pat)))
+            if parquet_files:
+                return Food101ParquetDataset(parquet_files, transform=transform)
+
         return Food101(root, split, transform, download=download)
 
 

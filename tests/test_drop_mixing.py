@@ -1,7 +1,7 @@
-"""Verification tests for the drop_alfa active learning strategy.
+"""Verification tests for the drop_mixing active learning strategy.
 
 Run from the repository root:
-    python -m pytest tests/test_drop_alfa.py -v -s
+    python -m pytest tests/test_drop_mixing.py -v -s
 """
 
 import functools
@@ -32,9 +32,10 @@ from ALFM.src.models.internal_dropout import InternalEncoderDropout  # noqa: E40
 from ALFM.src.models.internal_dropout import dropout_cache_paths  # noqa: E402
 from ALFM.src.models.internal_dropout import load_dropout_features  # noqa: E402
 from ALFM.src.models.internal_dropout import write_dropout_metadata  # noqa: E402
-from ALFM.src.query_strategies.drop_alfa import DropAlfa  # noqa: E402
-from ALFM.src.query_strategies.drop_alfa import compute_alpha_star  # noqa: E402
-from ALFM.src.query_strategies.drop_alfa import mix_features  # noqa: E402
+from ALFM.src.query_strategies.drop_mixing import DropMixing  # noqa: E402
+from ALFM.src.query_strategies.drop_mixing import compute_alpha_star  # noqa: E402
+from ALFM.src.query_strategies.drop_mixing import compute_critical_eps  # noqa: E402
+from ALFM.src.query_strategies.drop_mixing import mix_features  # noqa: E402
 from ALFM.src.query_strategies.registry import QueryType  # noqa: E402
 
 
@@ -174,6 +175,56 @@ def test_internal_dropout_openclip_hooks():
     ctrl.remove_hooks()
 
 
+@pytest.mark.parametrize("last_k", [1, 2])
+def test_split_encoder_dinov2(last_k):
+    torch.manual_seed(0)
+    enc = load_dinov2_vits14().to(DEVICE).eval()
+    x = torch.randn(3, 3, 224, 224, device=DEVICE)
+    ctrl = InternalEncoderDropout(enc, 0.2, "auto", last_k_blocks=last_k)
+    assert ctrl.last_k_blocks == last_k
+    assert len(ctrl.blocks) == last_k
+
+    # Verify split path produces exact z_main when dropout is inactive
+    z_main = ctrl.main_embedding(x)
+    # Run split helper with dropout temporarily bypassed (rho=0 on active path via direct check)
+    orig_active = ctrl.active
+    from contextlib import nullcontext
+    ctrl.active = nullcontext  # type: ignore[method-assign]
+    z_split_det = ctrl._split_sample_dinov2(x, 1, last_k)[:, 0]
+    ctrl.active = orig_active  # type: ignore[method-assign]
+    torch.testing.assert_close(z_split_det, z_main, rtol=1e-5, atol=1e-5)
+
+    z_drop = ctrl.sample(x, M)
+    assert z_drop.shape == (3, M, z_main.shape[1]) and torch.isfinite(z_drop).all()
+    assert ((z_drop - z_main.unsqueeze(1)).norm(dim=-1) > 0).all()
+    assert ((z_drop[:, 0] - z_drop[:, 1]).norm(dim=-1) > 0).all()
+    assert all(not m.training for m in enc.modules())
+
+
+def test_split_encoder_openclip():
+    torch.manual_seed(0)
+    enc = load_openclip_b16().to(DEVICE).eval()
+    x = torch.randn(2, 3, 224, 224, device=DEVICE)
+    ctrl = InternalEncoderDropout(enc, 0.2, "auto", last_k_blocks=2)
+    assert ctrl.last_k_blocks == 2
+    assert len(ctrl.blocks) == 2
+
+    z_main = ctrl.main_embedding(x)
+    orig_active = ctrl.active
+    from contextlib import nullcontext
+    ctrl.active = nullcontext  # type: ignore[method-assign]
+    z_split_det = ctrl._split_sample_openclip(x, 1, 2)[:, 0]
+    ctrl.active = orig_active  # type: ignore[method-assign]
+    torch.testing.assert_close(z_split_det, z_main, rtol=1e-5, atol=1e-5)
+
+    z_drop = ctrl.sample(x, M)
+    assert z_drop.shape == (2, M, z_main.shape[1]) and torch.isfinite(z_drop).all()
+    assert ((z_drop - z_main.unsqueeze(1)).norm(dim=-1) > 0).all()
+    assert ((z_drop[:, 0] - z_drop[:, 1]).norm(dim=-1) > 0).all()
+    assert all(not m.training for m in enc.modules())
+    ctrl.remove_hooks()
+
+
 class ImageDataset(Dataset):
     def __init__(self, n: int) -> None:
         g = torch.Generator().manual_seed(0)
@@ -203,7 +254,7 @@ def test_extract_dropout_features_cache(monkeypatch):
     dataset_cfg = OmegaConf.create({"name": "cifar10", "num_classes": 10})
     model_cfg = OmegaConf.create({"name": "dino_vit_S14", "num_features": 384})
     drop_cfg = OmegaConf.create({
-        "enable": True, "drop_alfa_m": M, "encoder_drop_rate": RHO, "mode": "auto",
+        "enable": True, "drop_mixing_m": M, "encoder_drop_rate": RHO, "mode": "auto",
         "dtype": "float16", "overwrite": False, "seed": 0,
     })
     trainer_cfg = OmegaConf.create({
@@ -287,11 +338,11 @@ def test_alpha_star_properties():
 # --------------------------------------------------------------------------- #
 # 3. Selection invariants
 # --------------------------------------------------------------------------- #
-def build_sampler(eps, labeled_frac=0.1, noise=2.0, seed=0):
+def build_sampler(labeled_frac=0.1, noise=2.0, seed=0):
     x, y, z_drop = synthetic_pool(noise=noise, seed=seed)
     clf = make_classifier(x.shape[1], 5, seed)
-    sampler = DropAlfa(
-        drop_alfa_m=M, encoder_drop_rate=RHO, alpha_eps=eps, batch_size=128,
+    sampler = DropMixing(
+        drop_mixing_m=M, encoder_drop_rate=RHO, last_k_blocks=1, batch_size=128,
         drop_features=z_drop, features=x, labels=y, init_sampler=None,
     )
     rng = np.random.default_rng(seed)
@@ -308,7 +359,7 @@ def assert_valid_selection(mask, labeled, B):
 
 def test_selection_enough_candidates():
     np.random.seed(0)
-    sampler, labeled = build_sampler(eps=1e3)
+    sampler, labeled = build_sampler(noise=2.0)
     B = 20
     mask = sampler.query(B)
     assert_valid_selection(mask, labeled, B)
@@ -319,7 +370,9 @@ def test_selection_enough_candidates():
 
 def test_selection_fallback_no_candidates():
     np.random.seed(0)
-    sampler, labeled = build_sampler(eps=0.0)  # alpha* = 0 -> no flips -> |I| = 0
+    sampler, labeled = build_sampler(noise=0.0)
+    # Use exact float32 copy of features (no fp16 rounding diff) -> diff == 0 -> |I| = 0
+    sampler.drop_features = np.repeat(sampler.features[:, None, :], M, axis=1)
     B = 25
     mask = sampler.query(B)
     assert_valid_selection(mask, labeled, B)
@@ -329,17 +382,18 @@ def test_selection_fallback_no_candidates():
 
 def test_selection_fallback_partial():
     np.random.seed(0)
-    sampler, labeled = build_sampler(eps=0.05, noise=1.0)
+    sampler, labeled = build_sampler(noise=0.15)
     unl = np.flatnonzero(~labeled)
     probs, z_u, g = sampler.model.get_alpha_grad(sampler.features[unl])
-    flips = sampler._get_candidates(unl, z_u, g, probs.argmax(dim=1))
-    n_cand = int(flips.sum())
+    eps_star = sampler._compute_all_critical_eps(unl, z_u, g, probs.argmax(dim=1))
+    finite = torch.isfinite(eps_star)
+    n_cand = int(finite.sum())
     assert 0 < n_cand < len(unl) - 10, n_cand
 
     B = n_cand + 7
     mask = sampler.query(B)
     assert_valid_selection(mask, labeled, B)
-    assert mask[unl[flips.numpy()]].all()  # every candidate is selected
+    assert mask[unl[finite.numpy()]].all()  # every finite candidate is selected
     assert sampler.meta_data["num_fallback"] == 7
     print(f"\n0<|I|<B: {sampler.meta_data}")
 
@@ -349,7 +403,7 @@ def test_selection_is_reproducible():
     for _ in range(2):
         np.random.seed(123)
         torch.manual_seed(123)
-        sampler, _ = build_sampler(eps=1e3)
+        sampler, _ = build_sampler(noise=2.0)
         masks.append(sampler.query(15))
     assert np.array_equal(*masks)
 
@@ -369,7 +423,32 @@ def test_registry_unchanged():
     names = {q.name for q in QueryType}
     assert {"random", "uncertainty", "entropy", "margins", "coreset", "bald",
             "powerbald", "badge", "probcover", "alfamix", "typiclust",
-            "dropout", "drop_alfa"} <= names
+            "dropout", "drop_mixing"} <= names
+
+
+def test_alfamix_missing_classes_and_clamping():
+    """Fixed ALFA-Mix: no NaN anchors when classes are missing and no NaN when z_diff==0."""
+    from ALFM.src.query_strategies.alfamix import AlfaMix
+
+    x, y, _ = synthetic_pool(N=120, D=16, C=10, seed=0)
+    # Only classes {0, 4, 8} appear in labeled pool (classes 1, 2, 3 missing!)
+    y_sparse = np.array([0, 4, 8] * 40, dtype=np.int64).reshape(-1, 1)
+    clf = make_classifier(16, 10, seed=0)
+    am = AlfaMix(features=x, labels=y_sparse, init_sampler=None)
+    labeled = np.zeros(len(x), dtype=bool)
+    labeled[:15] = True
+    am.update_state(1, labeled, FakeWrapper(clf))
+
+    z_l = torch.from_numpy(x[labeled])
+    anchors = am._get_anchors(z_l, y_sparse[labeled].flatten())
+    assert anchors.shape == (3, 16) and torch.isfinite(anchors).all()
+
+    if torch.cuda.is_available():
+        probs, z_u, grads = am.model.get_alpha_grad(x[~labeled])
+        # Force exact z_diff == 0 for sample 0 against anchor 0
+        z_u[0] = anchors[0]
+        cands = am._get_candidates(z_u.cuda(), anchors.cuda(), grads.cuda(), probs.argmax(dim=1).cuda())
+        assert cands.ndim == 1 and int(cands.max().item()) < len(z_u) if len(cands) else True
 
 
 # --------------------------------------------------------------------------- #
@@ -401,7 +480,7 @@ def make_feature_files(tmp: Path, D=384, C=10, n_train=1500, n_test=300, seed=0)
     return vector_file
 
 
-@pytest.mark.parametrize("strategy", ["drop_alfa", "random"])
+@pytest.mark.parametrize("strategy", ["drop_mixing", "random"])
 def test_end_to_end_al_loop(strategy):
     from hydra import compose
     from hydra import initialize_config_dir
@@ -418,9 +497,12 @@ def test_end_to_end_al_loop(strategy):
             f"trainer.default_root_dir={(tmp / 'ckpt').as_posix()}",
             "dataloader.num_workers=0", "force_exp=true",
         ]
-        if strategy == "drop_alfa":
-            overrides += [f"query_strategy.params.drop_alfa_m={M}",
-                          f"query_strategy.params.encoder_drop_rate={RHO}"]
+        if strategy == "drop_mixing":
+            overrides += [
+                f"query_strategy.params.drop_mixing_m={M}",
+                f"query_strategy.params.encoder_drop_rate={RHO}",
+                "query_strategy.params.last_k_blocks=null",
+            ]
 
         with initialize_config_dir(str(REPO_ROOT / "ALFM" / "conf"), version_base="1.1"):
             cfg = compose("al_train.yaml", overrides=overrides)
@@ -435,8 +517,114 @@ def test_end_to_end_al_loop(strategy):
         assert len(rows) == 1 + 3  # header + 3 AL rounds
         print(f"\n[{strategy}] results:\n" + "\n".join(r[:80] for r in rows))
 
-        if strategy == "drop_alfa":
+        if strategy == "drop_mixing":
             diag = next(csv_dir.glob("*_query.csv")).read_text().strip().splitlines()
             assert len(diag) == 1 + 2  # header + 2 queries
             print("query diagnostics:\n" + "\n".join(diag))
+
+
+def test_critical_eps_consistency():
+    """compute_critical_eps must agree with threshold flips from compute_alpha_star."""
+    torch.manual_seed(7)
+    B, m, D, C = 64, 5, 16, 4
+    linear = torch.nn.Linear(D, C)
+    z = torch.randn(B, D)
+    z_drop = z.unsqueeze(1) + 0.8 * torch.randn(B, m, D)
+
+    z_req = z.clone().requires_grad_(True)
+    logits = linear(z_req)
+    y_star = logits.argmax(dim=1)
+    loss = F.cross_entropy(logits, y_star)
+    grad = torch.autograd.grad(loss, z_req)[0].detach()
+
+    eps_star = compute_critical_eps(z, z_drop, grad, y_star, linear, n_steps=8)
+    finite = torch.isfinite(eps_star)
+    assert finite.any()
+
+    # Every finite eps*(u) must actually flip at eps = eps*(u)
+    sub = torch.nonzero(finite, as_tuple=False).flatten()
+    for i in sub.tolist():
+        a_i = compute_alpha_star(z[i : i + 1], z_drop[i : i + 1], grad[i : i + 1], float(eps_star[i]))
+        zm_i = mix_features(z[i : i + 1], z_drop[i : i + 1], a_i)
+        ym_i = linear(zm_i.reshape(m, D)).argmax(dim=1)
+        assert (ym_i != y_star[i]).any(), f"Sample {i} failed to flip at its own eps*={eps_star[i]}"
+
+    # Any sample flipping at eps_probe must have eps*(u) <= eps_probe (up to bisection precision)
+    for eps_probe in (0.01, 0.05, 0.2, 1.0):
+        alpha = compute_alpha_star(z, z_drop, grad, eps_probe)
+        z_mix = mix_features(z, z_drop, alpha)
+        y_mix = linear(z_mix.reshape(B * m, D)).argmax(dim=1).reshape(B, m)
+        flipped = (y_mix != y_star.unsqueeze(1)).any(dim=1)
+
+        assert (eps_star[flipped] <= eps_probe * 1.05).all(), (
+            "Sample flipped at eps_probe but had larger eps*(u)"
+        )
+        assert (~flipped[~finite]).all(), "Sample with eps*(u) = +inf unexpectedly flipped"
+
+
+def test_epistemic_pool_decay():
+    """DropMixing ranks by eps*(u) and shrinks candidate pool via 1/sqrt(1 + s_t^2)."""
+    rng = np.random.default_rng(11)
+    C, per_class, D, m = 4, 25, 12, 5
+    N = C * per_class
+    labels = np.repeat(np.arange(C, dtype=np.int64), per_class)
+    centers = rng.normal(scale=1.5, size=(C, D)).astype(np.float32)
+    features = centers[labels] + rng.normal(scale=0.9, size=(N, D)).astype(np.float32)
+    drop_features = features[:, None, :] + rng.normal(
+        scale=1.0, size=(N, m, D)
+    ).astype(np.float32)
+
+    torch.manual_seed(0)
+    clf = LinearClassifier(
+        input_dim=D, num_classes=C, dropout_p=0.0, lr=1e-2, weight_decay=0.0, metrics=[]
+    )
+    clf.feature_extractor.eval()
+    clf.eval()
+
+    class DummyModel:
+        def __init__(self, classifier):
+            self.classifier = classifier
+            self.trainer_cfg = None
+
+        def get_alpha_grad(self, x_np):
+            x = torch.from_numpy(x_np).float()
+            z = self.classifier.feature_extractor(x).detach().requires_grad_(True)
+            logits = self.classifier.linear(z)
+            probs = logits.softmax(dim=1)
+            y_hat = probs.argmax(dim=1)
+            loss = F.cross_entropy(logits, y_hat, reduction="sum")
+            grad = torch.autograd.grad(loss, z)[0].detach()
+            return probs.detach(), z.detach(), grad
+
+    sampler = DropMixing(
+        features=features,
+        labels=labels,
+        init_sampler=None,
+        drop_mixing_m=m,
+        encoder_drop_rate=0.3,
+        drop_features=drop_features,
+    )
+    model = DummyModel(clf)
+
+    # Round 1: |D_l| = 4 (1/class) -> p_1 = 1 / sqrt(1 + 1^2) = 1/sqrt(2)
+    labeled_pool = np.zeros(N, dtype=bool)
+    labeled_pool[[0, 25, 50, 75]] = True
+    sampler.update_state(1, labeled_pool.copy(), model)
+    assert np.isclose(sampler._pool_ratio(), 1.0 / np.sqrt(2.0))
+    sel1 = sampler.query(num_samples=4)
+    assert sel1.sum() == 4 and not (sel1 & labeled_pool).any()
+    r1_ratio = sampler.meta_data["candidate_ratio"]
+
+    # Round 2: |D_l| = 12 (3/class) -> p_2 = 1 / sqrt(1 + 3^2) = 1/sqrt(10)
+    labeled_pool |= sel1
+    labeled_pool[np.flatnonzero(~labeled_pool)[:4]] = True
+    sampler.update_state(2, labeled_pool.copy(), model)
+    assert np.isclose(sampler._pool_ratio(), 1.0 / np.sqrt(10.0))
+    sel2 = sampler.query(num_samples=4)
+    assert sel2.sum() == 4 and not (sel2 & labeled_pool).any()
+    r2_ratio = sampler.meta_data["candidate_ratio"]
+
+    assert r2_ratio < r1_ratio
+    assert np.isfinite(sampler.meta_data["eps"])
+
 

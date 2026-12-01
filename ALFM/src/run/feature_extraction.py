@@ -124,6 +124,7 @@ def extract_features(
     if trainer.local_rank == 0:
         features, labels = shm_writer.get_predictions()
         save_vectors(features, labels, vector_file, split)
+        del features, labels  # release SharedMemory buffer views before close (Windows)
         shm_writer.close()
 
     trainer.strategy.barrier()
@@ -139,7 +140,7 @@ def extract_dropout_features(
     dataloader: Callable[..., DataLoader[Any]],
     trainer_cfg: DictConfig,
 ) -> None:
-    """Extract ``m`` internal-encoder dropout embeddings per pool image (drop_alfa).
+    """Extract ``m`` internal-encoder dropout embeddings per pool image (drop_mixing).
 
     The frozen backbone is run ``m`` times per image with dropout (rate ``rho``)
     applied *inside* its transformer blocks; every weight stays frozen and every
@@ -161,19 +162,22 @@ def extract_dropout_features(
     dataset_type = DatasetType[dataset_cfg.name]
     model_type = ModelType[model_cfg.name]
 
-    m = int(dropout_cfg.drop_alfa_m)
+    m = int(dropout_cfg.drop_mixing_m)
     rho = float(dropout_cfg.encoder_drop_rate)
     dtype = str(dropout_cfg.dtype)
+    raw_last_k = dropout_cfg.get("last_k_blocks", None)
+    last_k = None if raw_last_k is None else int(raw_last_k)
 
     dst_dir = os.path.join(feature_dir, f"{dataset_type.name}")
     vector_file = os.path.join(dst_dir, f"{model_type.name}.hdf")
-    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, "train")
+    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, "train", last_k)
     os.makedirs(dst_dir, exist_ok=True)
 
-    if dropout_cache_complete(vector_file, m, rho) and not dropout_cfg.overwrite:
+    if dropout_cache_complete(vector_file, m, rho, last_k_blocks=last_k) and not dropout_cfg.overwrite:
         logging.warning(
-            f"Internal-dropout features (m={m}, rho={rho}) have already been computed "
-            + f"for the {dataset_type.name} dataset with the {model_type.name} model"
+            f"Internal-dropout features (m={m}, rho={rho}, last_k_blocks={last_k}) "
+            + f"have already been computed for the {dataset_type.name} dataset with the "
+            + f"{model_type.name} model"
         )
         return  # skip feature extraction
 
@@ -183,7 +187,9 @@ def extract_dropout_features(
         dataset_type, root=dataset_dir, train=True, transform=transform
     )
 
-    wrapper = DropoutBackboneWrapper(model, m, rho, str(dropout_cfg.mode), dtype)
+    wrapper = DropoutBackboneWrapper(
+        model, m, rho, str(dropout_cfg.mode), dtype, last_k_blocks=last_k
+    )
     partial_path = npy_path.replace(".npy", ".partial.npy")
     writer = MemmapPredictionWriter(
         partial_path, (len(dataset), m, model_cfg.num_features), dtype
@@ -205,8 +211,9 @@ def extract_dropout_features(
                 "backbone": model_type.name,
                 "split": "train",
                 "shape": [len(dataset), m, int(model_cfg.num_features)],
-                "drop_alfa_m": m,
+                "drop_mixing_m": m,
                 "encoder_drop_rate": rho,
+                "last_k_blocks": wrapper.controller.last_k_blocks,
                 "dtype": dtype,
                 "mode": wrapper.controller.mode,
                 "perturbed_modules": wrapper.controller.perturbed_modules,

@@ -1,6 +1,7 @@
 """ALFA-Mix query strategy."""
 
 from typing import Any
+from typing import Optional
 
 import numpy as np
 import torch
@@ -12,27 +13,31 @@ from ALFM.src.clustering.kmeans import cluster_features
 from ALFM.src.query_strategies.base_query import BaseQuery
 
 
+DELTA = 1e-8
+
+
 class AlfaMix(BaseQuery):
     """ALFA-Mix Active Learning - https://arxiv.org/abs/2203.07034 ."""
 
-    def __init__(self, **params: Any) -> None:
+    def __init__(self, alpha_eps: Optional[float] = None, **params: Any) -> None:
         """Call the superclass constructor."""
         super().__init__(**params)
         D = params["features"].shape[1]
-        self.eps = 0.2 / np.sqrt(D)
+        self.eps = 0.2 / np.sqrt(D) if alpha_eps is None else float(alpha_eps)
 
     def _get_anchors(
         self, features: torch.Tensor, labels: NDArray[np.int64]
     ) -> torch.Tensor:
-        seen_classes = len(np.unique(labels))
+        unique_classes = np.unique(labels)
         anchors = []
 
-        for i in track(range(seen_classes), description="[green]Alfamix anchors"):
-            anchor = features[labels == i].mean(dim=0)
+        for c in track(unique_classes, description="[green]Alfamix anchors"):
+            anchor = features[labels == c].mean(dim=0)
             anchors.append(anchor)
 
         return torch.stack(anchors)
 
+    @torch.no_grad()
     def _get_candidates(
         self,
         z_u: torch.Tensor,
@@ -46,10 +51,14 @@ class AlfaMix(BaseQuery):
         self.model.classifier.linear.cuda()
         candidates = torch.zeros_like(y_star, dtype=torch.bool, device=device)
         grad_norm = torch.norm(z_grad, dim=1, keepdim=True)
+        upper = 1.0 - max(DELTA, torch.finfo(z_u.dtype).eps)
 
         for z_s in track(z_star, description="[green]ALFA-Mix candidate selection"):
             # find unlabeled samples not in the candidate pool
             current = torch.nonzero(~candidates).flatten()
+            if len(current) == 0:
+                break
+
             step_size = 512000
 
             for i in range(0, len(current), step_size):
@@ -62,7 +71,14 @@ class AlfaMix(BaseQuery):
 
                 z_diff = z_s - z
                 diff_norm = torch.norm(z_diff, dim=1, keepdim=True)
-                alpha = self.eps * diff_norm * zg / (zg_norm * z_diff)
+
+                # Zero-guard and mandatory convex clamping alpha* in [0, 1 - delta)
+                valid = z_diff.abs() > DELTA
+                safe_diff = torch.where(valid, z_diff, torch.ones_like(z_diff))
+                alpha = self.eps * diff_norm / (zg_norm + DELTA) * (zg / safe_diff)
+                alpha = torch.where(valid, alpha, torch.zeros_like(alpha))
+                alpha = alpha.clamp(min=0.0, max=upper)
+
                 z_lerp = alpha * z_s + (1 - alpha) * z
 
                 probs = self.model.classifier.linear(z_lerp).softmax(dim=1)

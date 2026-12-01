@@ -3,6 +3,8 @@
 import logging
 import os
 
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import h5py
 import hydra
 from dotenv import dotenv_values

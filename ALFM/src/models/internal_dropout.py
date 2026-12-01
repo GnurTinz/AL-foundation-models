@@ -1,6 +1,6 @@
-"""Internal-encoder dropout for frozen foundation-model backbones (drop_alfa, Stage 0).
+"""Internal-encoder dropout for frozen foundation-model backbones (drop_mixing, Stage 0).
 
-DropQuery applies dropout on the *final* feature vector. drop_alfa instead perturbs the
+DropQuery applies dropout on the *final* feature vector. drop_mixing instead perturbs the
 representation *inside* the frozen encoder: dropout is applied to internal transformer
 block activations (attention output projection / MLP hidden units) with rate ``rho``,
 while every weight stays frozen and every normalization layer stays in ``eval()`` mode.
@@ -108,11 +108,19 @@ class InternalEncoderDropout:
         mode: ``"auto"`` | ``"native"`` | ``"hook"`` (see module docstring).
     """
 
-    def __init__(self, encoder: nn.Module, rho: float, mode: str = "auto") -> None:
+    def __init__(
+        self,
+        encoder: nn.Module,
+        rho: float,
+        mode: str = "auto",
+        last_k_blocks: Optional[int] = None,
+    ) -> None:
         if not 0.0 < rho < 1.0:
             raise ValueError(f"encoder_drop_rate must be in (0, 1), got {rho}")
         if mode not in ("auto", "native", "hook"):
             raise ValueError(f"Unknown internal dropout mode '{mode}'")
+        if last_k_blocks is not None and int(last_k_blocks) < 1:
+            raise ValueError(f"last_k_blocks must be >= 1 or None, got {last_k_blocks}")
 
         self.encoder = encoder
         self.rho = float(rho)
@@ -125,14 +133,22 @@ class InternalEncoderDropout:
         self.encoder.requires_grad_(False)
         self.encoder.eval()
 
-        self.blocks = find_transformer_blocks(encoder)
-        if not self.blocks:
+        all_blocks = find_transformer_blocks(encoder)
+        if not all_blocks:
             raise RuntimeError(
                 "Could not locate transformer blocks inside the encoder; "
                 "internal dropout cannot be applied."
             )
 
-        # (qualified name, module, original p) for nn.Dropout modules inside blocks
+        self.total_blocks = len(all_blocks)
+        if last_k_blocks is not None and int(last_k_blocks) < self.total_blocks:
+            self.last_k_blocks: Optional[int] = int(last_k_blocks)
+            self.blocks = all_blocks[-self.last_k_blocks :]
+        else:
+            self.last_k_blocks = None
+            self.blocks = all_blocks
+
+        # (qualified name, module, original p) for nn.Dropout modules inside target blocks
         self.native: List[Tuple[str, nn.Module, float]] = [
             (f"{bname}.{name}", module, float(module.p))
             for bname, block in self.blocks
@@ -150,7 +166,9 @@ class InternalEncoderDropout:
 
         logging.info(
             f"Internal encoder dropout: mode={self.mode}, rho={self.rho}, "
-            + f"blocks={len(self.blocks)}, perturbed modules={len(self.perturbed_modules)}"
+            + f"blocks={len(self.blocks)}/{self.total_blocks} "
+            + f"(last_k_blocks={self.last_k_blocks}), "
+            + f"perturbed modules={len(self.perturbed_modules)}"
         )
 
     # ------------------------------------------------------------------ hooks
@@ -255,9 +273,132 @@ class InternalEncoderDropout:
         self._set_active(False)
         return self.encoder(x).float()
 
+    def _split_sample_dinov2(self, x: torch.Tensor, m: int, k: int) -> Optional[torch.Tensor]:
+        """Fast Split-Encoder pass for DINOv2 ViTs: share the first (L - k) blocks."""
+        enc = self.encoder
+        if not (
+            hasattr(enc, "prepare_tokens_with_masks")
+            and hasattr(enc, "blocks")
+            and isinstance(enc.blocks, nn.ModuleList)
+            and hasattr(enc, "norm")
+            and len(enc.blocks) == self.total_blocks
+            and not getattr(enc, "chunked_blocks", False)
+        ):
+            return None
+
+        # 1) Shared deterministic prefix (dropout disabled)
+        self._set_active(False)
+        tokens = enc.prepare_tokens_with_masks(x)
+        split_at = self.total_blocks - k
+        for blk in enc.blocks[:split_at]:
+            tokens = blk(tokens)
+
+        # 2) m stochastic passes through ONLY the last k blocks + final norm/head
+        head = getattr(enc, "head", None)
+        outputs = []
+        with self.active():
+            for _ in range(m):
+                h = tokens
+                for blk in enc.blocks[split_at:]:
+                    h = blk(h)
+                out = enc.norm(h)[:, 0]
+                if head is not None:
+                    out = head(out)
+                outputs.append(out.float())
+
+        return torch.stack(outputs, dim=1)
+
+    def _split_sample_openclip(self, x: torch.Tensor, m: int, k: int) -> Optional[torch.Tensor]:
+        """Fast Split-Encoder pass for OpenCLIP VisionTransformer: share first (L - k) resblocks."""
+        enc = self.encoder
+        transformer = getattr(enc, "transformer", None)
+        resblocks = getattr(transformer, "resblocks", None) if transformer is not None else None
+        if not (
+            isinstance(resblocks, nn.ModuleList)
+            and len(resblocks) == self.total_blocks
+            and hasattr(enc, "conv1")
+            and hasattr(enc, "ln_pre")
+            and hasattr(enc, "ln_post")
+            and hasattr(enc, "_global_pool")
+            and not getattr(enc, "output_tokens", False)
+        ):
+            return None
+
+        # 1) Shared deterministic prefix (patch embed + first L - k resblocks)
+        self._set_active(False)
+        if getattr(enc, "input_patchnorm", False):
+            h = x.reshape(
+                x.shape[0],
+                x.shape[1],
+                enc.grid_size[0],
+                enc.patch_size[0],
+                enc.grid_size[1],
+                enc.patch_size[1],
+            )
+            h = h.permute(0, 2, 4, 1, 3, 5)
+            h = h.reshape(h.shape[0], enc.grid_size[0] * enc.grid_size[1], -1)
+            h = enc.patchnorm_pre_ln(h)
+            h = enc.conv1(h)
+        else:
+            h = enc.conv1(x)
+            h = h.reshape(h.shape[0], h.shape[1], -1)
+            h = h.permute(0, 2, 1)
+
+        cls_tok = enc.class_embedding.to(h.dtype) + torch.zeros(
+            h.shape[0], 1, h.shape[-1], dtype=h.dtype, device=h.device
+        )
+        h = torch.cat([cls_tok, h], dim=1)
+        h = h + enc.positional_embedding.to(h.dtype)
+        h = enc.patch_dropout(h)
+        h = enc.ln_pre(h)
+
+        batch_first = bool(getattr(transformer, "batch_first", False))
+        if not batch_first:
+            h = h.permute(1, 0, 2)  # NLD -> LND
+
+        split_at = self.total_blocks - k
+        for blk in resblocks[:split_at]:
+            h = blk(h)
+        prefix = h
+
+        # 2) m stochastic passes through ONLY the last k resblocks + post-norm/proj
+        attn_pool = getattr(enc, "attn_pool", None)
+        proj = getattr(enc, "proj", None)
+        outputs = []
+        with self.active():
+            for _ in range(m):
+                t = prefix
+                for blk in resblocks[split_at:]:
+                    t = blk(t)
+                if not batch_first:
+                    t = t.permute(1, 0, 2)  # LND -> NLD
+                if attn_pool is not None:
+                    t = attn_pool(t)
+                    t = enc.ln_post(t)
+                    pooled, _ = enc._global_pool(t)
+                else:
+                    pooled, _ = enc._global_pool(t)
+                    pooled = enc.ln_post(pooled)
+                if proj is not None:
+                    pooled = pooled @ proj
+                outputs.append(pooled.float())
+
+        return torch.stack(outputs, dim=1)
+
     @torch.no_grad()
     def sample(self, x: torch.Tensor, m: int) -> torch.Tensor:
-        """Run ``m`` independent stochastic passes -> tensor of shape (B, m, D)."""
+        """Run ``m`` independent stochastic passes -> tensor of shape (B, m, D).
+
+        When ``last_k_blocks`` is set, the first ``L - k`` blocks are computed only
+        once in deterministic ``eval()`` mode and reused across all ``m`` branches
+        (3-5x faster on ViT backbones).
+        """
+        if self.last_k_blocks is not None:
+            for split_fn in (self._split_sample_dinov2, self._split_sample_openclip):
+                out = split_fn(x, m, self.last_k_blocks)
+                if out is not None:
+                    return out
+
         outputs = []
 
         with self.active():
@@ -302,16 +443,22 @@ class DropoutBackboneWrapper(pl.LightningModule):
     """Predict ``m`` internal-dropout embeddings per image with a frozen backbone."""
 
     def __init__(
-        self, model: nn.Module, m: int, rho: float, mode: str = "auto", dtype: str = "float16"
+        self,
+        model: nn.Module,
+        m: int,
+        rho: float,
+        mode: str = "auto",
+        dtype: str = "float16",
+        last_k_blocks: Optional[int] = None,
     ) -> None:
         super().__init__()
         if m < 1:
-            raise ValueError(f"drop_alfa_m must be >= 1, got {m}")
+            raise ValueError(f"drop_mixing_m must be >= 1, got {m}")
 
         self.model = model
         self.m = int(m)
         self.np_dtype = np.dtype(dtype)
-        self.controller = InternalEncoderDropout(model, rho, mode)
+        self.controller = InternalEncoderDropout(model, rho, mode, last_k_blocks)
         self._checked = False
 
     def predict_step(  # type: ignore[override]
@@ -380,23 +527,39 @@ class MemmapPredictionWriter(pl.callbacks.BasePredictionWriter):
 
 
 # --------------------------------------------------------------------------- #
-# Cache helpers (shared by extraction and the drop_alfa query strategy)
+# Cache helpers (shared by extraction and the drop_mixing query strategy)
 # --------------------------------------------------------------------------- #
 def dropout_cache_paths(
-    vector_file: str, m: int, rho: float, split: str = "train"
+    vector_file: str,
+    m: int,
+    rho: float,
+    split: str = "train",
+    last_k_blocks: Optional[int] = None,
 ) -> Tuple[str, str]:
     """Return (``.npy`` path, ``.json`` metadata path) for a dropout-embedding cache.
 
     The cache lives next to the main HDF feature file
-    ``{FEATURE_CACHE_DIR}/{dataset}/{model}.hdf`` and is tagged with m and rho, e.g.
-    ``{FEATURE_CACHE_DIR}/cifar100/dino_vit_g14__internal_dropout_m5_rho0.2_train.npy``.
+    ``{FEATURE_CACHE_DIR}/{dataset}/{model}.hdf`` and is tagged with m, rho (and
+    ``last{k}`` when split-encoder mode is used), e.g.
+    ``{FEATURE_CACHE_DIR}/cifar100/dino_vit_g14__internal_dropout_m5_rho0.2_train.npy``
+    or ``..._m5_rho0.2_last2_train.npy``.
     """
-    stem = f"{os.path.splitext(vector_file)[0]}__internal_dropout_m{int(m)}_rho{float(rho):g}_{split}"
+    last_tag = f"_last{int(last_k_blocks)}" if last_k_blocks is not None else ""
+    stem = (
+        f"{os.path.splitext(vector_file)[0]}"
+        f"__internal_dropout_m{int(m)}_rho{float(rho):g}{last_tag}_{split}"
+    )
     return f"{stem}.npy", f"{stem}.json"
 
 
-def dropout_cache_complete(vector_file: str, m: int, rho: float, split: str = "train") -> bool:
-    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, split)
+def dropout_cache_complete(
+    vector_file: str,
+    m: int,
+    rho: float,
+    split: str = "train",
+    last_k_blocks: Optional[int] = None,
+) -> bool:
+    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, split, last_k_blocks)
 
     if not (os.path.isfile(npy_path) and os.path.isfile(meta_path)):
         return False
@@ -416,15 +579,21 @@ def load_dropout_features(
     rho: float,
     expected_shape: Optional[Tuple[int, int]] = None,
     split: str = "train",
+    last_k_blocks: Optional[int] = None,
 ) -> np.memmap:
     """Memory-map cached internal-dropout embeddings of shape (N, m, D)."""
-    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, split)
+    npy_path, meta_path = dropout_cache_paths(vector_file, m, rho, split, last_k_blocks)
 
-    if not dropout_cache_complete(vector_file, m, rho, split):
+    if not dropout_cache_complete(vector_file, m, rho, split, last_k_blocks):
+        last_arg = (
+            f" dropout_features.last_k_blocks={int(last_k_blocks)}"
+            if last_k_blocks is not None
+            else ""
+        )
         raise FileNotFoundError(
             f"Internal-dropout embeddings not found (or incomplete): '{npy_path}'. "
             + "Run feature extraction with dropout_features.enable=true "
-            + f"dropout_features.drop_alfa_m={m} dropout_features.encoder_drop_rate={rho}"
+            + f"dropout_features.drop_mixing_m={m} dropout_features.encoder_drop_rate={rho}{last_arg}"
         )
 
     features = np.load(npy_path, mmap_mode="r")
